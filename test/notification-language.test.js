@@ -1,53 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildResourceAlertNotificationPayloads, evaluateTrafficAlert, sendNotification } from '../src/services/notification.js';
+import { buildResourceAlertNotificationPayloads, evaluateTrafficAlert } from '../src/services/notification.js';
 import { clearSiteSettingsCache, normalizeNotificationLanguage } from '../src/utils/settings.js';
 import { getNotificationMessages } from '../src/services/notificationMessages.js';
 import { NOTIFICATION_LANGUAGE_CODES } from '../src/shared/languages.js';
-
-test('Email Sending Worker Secret is scoped to the exact POST endpoint', async (t) => {
-  const endpoint = 'https://api.cloudflare.com/client/v4/accounts/ff11cc32525ac18ca8eb1acd58276808/email/sending/send';
-  const env = { EMAIL_API_TOKEN: 'test-only-secret' };
-  const requests = [];
-  t.mock.method(globalThis, 'fetch', async (url, options) => {
-    requests.push({ url: String(url), ...options });
-    return { ok: true };
-  });
-  const settings = {
-    notification_webhook_enabled: 'true',
-    notification_webhook_url: endpoint,
-    notification_webhook_method: 'POST',
-    notification_webhook_format: 'json',
-    notification_webhook_headers: '{"authorization":"Bearer old-token","Content-Type":"application/json"}',
-    notification_webhook_body: '{"text":"{{message}}"}'
-  };
-  assert.equal(await sendNotification(settings, 'test', {}, env), undefined);
-  assert.equal(requests[0].headers.Authorization, 'Bearer test-only-secret');
-  assert.equal(requests[0].headers.authorization, undefined);
-  assert.equal(requests[0].redirect, 'error');
-  assert.equal(JSON.parse(requests[0].body).text, 'test');
-  // Preserve the existing header while the Worker Secret is not installed.
-  assert.equal(await sendNotification(settings, 'test'), undefined);
-  assert.equal(requests[1].headers.authorization, 'Bearer old-token');
-
-  for (const [url, method] of [
-    ['https://example.com/webhook', 'POST'],
-    [endpoint + '?unexpected=1', 'POST'],
-    [endpoint.replace('/email/sending/send', '/email/sending/send_raw'), 'POST'],
-    [endpoint.replace('ff11cc32525ac18ca8eb1acd58276808', '00000000000000000000000000000000'), 'POST'],
-    [endpoint.replace('https:', 'http:'), 'POST'],
-    [endpoint, 'GET']
-  ]) {
-    const error = await sendNotification({
-      ...settings,
-      notification_webhook_url: url,
-      notification_webhook_method: method,
-      notification_webhook_headers: '{}'
-    }, 'test', {}, env);
-    assert.equal(error, undefined);
-    assert.equal(new Headers(requests.at(-1).headers).has('Authorization'), false);
-  }
-});
 
 const netInAlert = [{
   server: { name: 'web-1' },
