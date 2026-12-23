@@ -438,13 +438,9 @@ export function useServerCardData(props) {
   const threeNetPanelCount = computed(() => getThreeNetPanelCount(props.sysConfig?.theme_options))
 
   const threeNetDetails = computed(() => {
-    const enabled = []
-    const disabled = []
-    for (const def of THREE_NET_DEFS) {
-      (isDisabledByLatestLoss(def.key) ? disabled : enabled).push(def)
-    }
-    // 启用的节点优先且保持原顺序；不足配置条数时用禁用节点按原顺序补位
-    return [...enabled, ...disabled].slice(0, threeNetPanelCount.value).map(buildThreeNetRow)
+    // 保留 0 条时隐藏面板的设置；其余情况只展示已启用节点，不限制条数或补位。
+    if (threeNetPanelCount.value === 0) return []
+    return THREE_NET_DEFS.filter(def => !isDisabledByLatestLoss(def.key)).map(buildThreeNetRow)
   })
 
   const hasThreeNetDetails = computed(() => threeNetDetails.value.length > 0)
