@@ -630,12 +630,25 @@ function buildWebhookBody(settings, context, format) {
   return renderTemplate(rawBody, context);
 }
 
-async function sendCustomWebhookNotification(settings, context) {
+async function sendCustomWebhookNotification(settings, context, env) {
   const method = normalizeNotificationWebhookMethod(settings.notification_webhook_method);
   const format = normalizeNotificationWebhookFormat(settings.notification_webhook_format);
   const endpoint = buildWebhookUrl(settings, context, method);
   const headers = parseWebhookHeaders(settings.notification_webhook_headers, context);
   const options = { method, headers };
+
+  // Only this account's exact Email Sending endpoint may receive the Worker Secret.
+  const emailEndpoint = 'https://api.cloudflare.com/client/v4/accounts/ff11cc32525ac18ca8eb1acd58276808/email/sending/send';
+  const emailToken = method === 'POST' && endpoint === emailEndpoint
+    ? String(env?.EMAIL_API_TOKEN || '').trim()
+    : '';
+  if (emailToken) {
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === 'authorization') delete headers[key];
+    }
+    headers.Authorization = `Bearer ${emailToken}`;
+    options.redirect = 'error';
+  }
 
   if (method !== 'GET') {
     const contentTypeHeader = Object.keys(headers).find(key => key.toLowerCase() === 'content-type');
@@ -647,7 +660,12 @@ async function sendCustomWebhookNotification(settings, context) {
     options.body = buildWebhookBody(settings, context, format);
   }
 
-  await fetchWithRetry(endpoint, options);
+  try {
+    await fetchWithRetry(endpoint, options);
+  } catch (error) {
+    if (emailToken) throw new Error('Cloudflare Email Sending request failed');
+    throw error;
+  }
 }
 
 const SERVERCHAN_MAX_KEY_PATTERN = /^scx-([1-9][0-9]{0,19})-(.+)$/;
@@ -874,7 +892,7 @@ export async function evaluateTrafficAlert(env, server, metrics, hooks = {}) {
       clients: [serverName],
       count: 1,
       message: msg
-    });
+    }, env);
     if (err) return; // 失败：不写，下次上报重试
 
     const newStr = JSON.stringify({ u: used, th: effectivePct, lim: limit });
@@ -998,7 +1016,7 @@ async function sendSmtpNotification(settings, context, formattedMsg) {
   }
 }
 
-export async function sendNotification(settings, msg, notificationContext = {}) {
+export async function sendNotification(settings, msg, notificationContext = {}, env) {
   const context = buildNotificationContext(settings || {}, msg, notificationContext);
   const formattedMsg = formatNotificationMessage(settings || {}, msg, context);
   context.notification = formattedMsg;
@@ -1007,7 +1025,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
   if (normalizeBooleanSetting(settings?.notification_webhook_enabled) === 'true') {
     if (!String(settings?.notification_webhook_url || '').trim()) return "自定义 Webhook 通知失败: 缺少 URL";
     try {
-      await sendCustomWebhookNotification(settings, context);
+      await sendCustomWebhookNotification(settings, context, env);
       return;
     } catch (e) {
       return "自定义 Webhook 通知发送失败: " + e.message;
@@ -1263,7 +1281,7 @@ export async function checkOfflineNodes(db, options = {}) {
         clients: offlineNodes.map(n => n.name),
         count: offlineNodes.length,
         message: nodeList
-      });
+      }, options.env);
     }
 
     if (recoveredNodes.length > 0) {
@@ -1275,7 +1293,7 @@ export async function checkOfflineNodes(db, options = {}) {
         clients: recoveredNodes.map(n => n.name),
         count: recoveredNodes.length,
         message: nodeList
-      });
+      }, options.env);
     }
   } catch (e) {
     console.error('离线检测失败:', e);
@@ -1459,7 +1477,7 @@ export async function checkResourceAlerts(env, options = {}) {
 
     const notificationPayloads = buildResourceAlertNotificationPayloads(alertNodes, recoveredNodes, siteSettings);
     for (const payload of notificationPayloads) {
-      const notificationError = await sendNotification(siteSettings, payload.msg, payload.context);
+      const notificationError = await sendNotification(siteSettings, payload.msg, payload.context, env);
       if (notificationError) {
         console.warn('[ResourceAlert] notification failed:', notificationError);
       }
@@ -1533,7 +1551,7 @@ export async function checkExpiringServers(db, options = {}) {
             clients: renewedServers.map(s => s.name),
             count: renewedServers.length,
             message: renewalList
-          });
+          }, options.env);
         } catch (e) {
           console.error('自动续费成功通知发送失败:', e);
         }
@@ -1551,7 +1569,7 @@ export async function checkExpiringServers(db, options = {}) {
           clients: expiringServers.map(s => s.name),
           count: expiringServers.length,
           message: serverList
-        });
+        }, options.env);
       } catch (e) {
         console.error('服务器到期提醒通知发送失败:', e);
       }

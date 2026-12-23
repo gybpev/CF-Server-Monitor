@@ -708,7 +708,7 @@ async function handleD1UsageAction({ data, sys }) {
   }
 }
 
-async function handleSendTestNotificationAction({ data }) {
+async function handleSendTestNotificationAction({ data, env }) {
   const {
     tg_bot_token,
     tg_chat_id,
@@ -755,7 +755,7 @@ async function handleSendTestNotificationAction({ data }) {
       clients: ['CF Server Monitor'],
       count: 1,
       message: messages.testMessage
-    });
+    }, env);
     if(result) {
       console.warn('Test notification failed:', result);
       // 附带具体失败原因，前端 i18n 未命中时会原样展示（不含密码等敏感信息）

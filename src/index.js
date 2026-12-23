@@ -482,7 +482,7 @@ export default {
           forceRefresh: !!env.METRICS_BROADCASTER && minute % 2 === 0
         });
         debug('[Cron] 开始执行离线节点检测');
-        await checkOfflineNodes(env.DB, { siteSettings });
+        await checkOfflineNodes(env.DB, { siteSettings, env });
         debug('[Cron] 离线节点检测完成');
         debug('[Cron] 开始执行资源负载告警检测');
         await checkResourceAlerts(env, { siteSettings });
@@ -495,7 +495,7 @@ export default {
         debug('[Cron] 每周数据清理任务完成');
       }
       debug('[Cron] 检查是否到达服务器到期检测时间');
-      await checkExpiringServers(env.DB, { scheduled: true, now: now.getTime() });
+      await checkExpiringServers(env.DB, { scheduled: true, now: now.getTime(), env });
     }else if(env.DEBUG == 1){
       if (cron === '0 0 * * 0') {
         debug('[Cron DEBUG] 开始执行每周数据清理任务（表轮换）');
@@ -503,7 +503,7 @@ export default {
         debug('[Cron DEBUG] 每周数据清理任务完成');
       } else if (cron === '0 12 * * *') {
         debug('[Cron DEBUG] 开始执行服务器到期检测');
-        await checkExpiringServers(env.DB);
+        await checkExpiringServers(env.DB, { env });
         debug('[Cron DEBUG] 服务器到期检测完成');
       }
     }
