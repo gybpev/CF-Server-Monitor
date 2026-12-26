@@ -1,40 +1,187 @@
-name: Upstream Sync
-
-permissions:
-  contents: write
-
+name: Upstream upgrade check
 on:
   schedule:
-    - cron: "0 0 * * *" # every day
+    - cron: '23 16 * * *'
   workflow_dispatch:
+permissions: {}
+concurrency:
+  group: upstream-upgrade
+  cancel-in-progress: false
 
 jobs:
-  sync_latest_from_upstream:
-    name: Sync latest commits from upstream repo
+  prepare:
+    if: github.repository == 'gybpev/CF-Server-Monitor' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    if: ${{ github.event.repository.fork }}
-
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      candidate: ${{ steps.merge.outputs.candidate }}
+      base: ${{ steps.merge.outputs.base }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      branch: ${{ steps.merge.outputs.branch }}
     steps:
-      # Step 1: run a standard checkout action
-      - name: Checkout target repo
-        uses: actions/checkout@v3
-
-      # Step 2: run the sync action
-      - name: Sync upstream changes
-        id: sync
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
+      - uses: actions/checkout@v4
         with:
-          upstream_sync_repo: huilang-me/CF-Server-Monitor
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }} # automatically generated, no need to set
-
-          # Set test_mode true to run tests instead of the true action!!
-          test_mode: false
-
-      - name: Sync check
-        if: failure()
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect version and prepare candidate
+        id: merge
+        shell: bash
         run: |
-          echo "[Error] 由于上游仓库的 workflow 文件变更，导致 GitHub 自动暂停了本次自动更新，请前往仓库页面手动执行 Sync Fork 操作。"
-          echo "[Error] Due to a change in the workflow file of the upstream repository, GitHub has automatically suspended the scheduled automatic update. You need to manually sync your fork."
-          exit 1
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$base" ]] || { echo 'main advanced; rerun'; exit 1; }
+          git fetch --no-tags https://github.com/huilang-me/CF-Server-Monitor.git refs/heads/main
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" "$base"; then
+            echo 'No new upstream commits' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          common=$(git merge-base "$base" "$upstream")
+          old_version=$(git show "$common:version.json" | jq -c '{workers,agent}')
+          new_version=$(git show "$upstream:version.json" | jq -c '{workers,agent}')
+          if [[ "$old_version" == "$new_version" ]]; then
+            echo 'Upstream version unchanged' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          branch="upstream-sync/${upstream:0:12}-${base:0:12}"
+          git switch -c candidate
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_AUTHOR_DATE=$(git show -s --format=%cI "$upstream")
+          export GIT_COMMITTER_DATE="$GIT_AUTHOR_DATE"
+          if ! git merge --no-ff --no-edit -m "Merge upstream ${upstream:0:12}" "$upstream"; then
+            echo 'Merge conflict: manual review required' >> "$GITHUB_STEP_SUMMARY"
+            git diff --name-only --diff-filter=U >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! git diff --quiet "$base" HEAD -- .github/workflows test/custom-regression.test.js wrangler.toml; then
+            echo 'Protected workflow, regression or production config changed: manual review required' >> "$GITHUB_STEP_SUMMARY"
+            git diff --name-only "$base" HEAD -- .github/workflows test/custom-regression.test.js wrangler.toml >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          candidate=$(git rev-parse HEAD)
+          existing=$(git ls-remote origin "refs/heads/$branch" | cut -f1)
+          [[ -z "$existing" || "$existing" == "$candidate" ]] || { echo 'Existing branch differs; not overwriting'; exit 1; }
+          git bundle create "$RUNNER_TEMP/candidate.bundle" refs/heads/candidate "^$base"
+          {
+            echo "candidate=$candidate"
+            echo "base=$base"
+            echo "upstream=$upstream"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+          git diff --stat "$base" "$candidate" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.merge.outputs.candidate != ''
+        with:
+          name: upgrade-candidate
+          path: ${{ runner.temp }}/candidate.bundle
+          retention-days: 3
+
+  validate:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: upgrade-candidate
+          path: ${{ runner.temp }}/upgrade
+      - name: Checkout exact candidate
+        env:
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+        run: |
+          git bundle verify "$RUNNER_TEMP/upgrade/candidate.bundle"
+          git fetch "$RUNNER_TEMP/upgrade/candidate.bundle" refs/heads/candidate:refs/heads/candidate
+          git checkout --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - name: Fork regression tests
+        run: node --test test/custom-regression.test.js
+      - name: Upstream tests
+        run: npm run test:all
+      - name: Frontend build
+        run: npm run build:frontend
+
+  publish:
+    needs: [prepare, validate]
+    if: needs.prepare.outputs.candidate != '' && needs.validate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: upgrade-candidate
+          path: ${{ runner.temp }}/upgrade
+      - name: Push tested candidate and open review PR
+        shell: bash
+        env:
+          BASE: ${{ needs.prepare.outputs.base }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$UPSTREAM" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BRANCH" == "upstream-sync/${UPSTREAM:0:12}-${BASE:0:12}" ]]
+          git bundle verify "$RUNNER_TEMP/upgrade/candidate.bundle"
+          git fetch "$RUNNER_TEMP/upgrade/candidate.bundle" refs/heads/candidate:refs/heads/candidate
+          [[ "$(git rev-parse refs/heads/candidate)" == "$CANDIDATE" ]]
+          [[ "$(git show -s --format=%P "$CANDIDATE")" == "$BASE $UPSTREAM" ]]
+          git diff --exit-code "$BASE" "$CANDIDATE" -- .github/workflows test/custom-regression.test.js wrangler.toml
+          [[ "$(git ls-remote origin refs/heads/main | cut -f1)" == "$BASE" ]] || { echo 'main advanced; rerun'; exit 1; }
+          gh auth setup-git
+          existing=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          [[ -z "$existing" || "$existing" == "$CANDIDATE" ]]
+          git push origin "$CANDIDATE:refs/heads/$BRANCH"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$CANDIDATE" -f state=success -f context=upstream/validation -f description='Fork regressions, upstream tests and build passed' -f target_url="$run_url"
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --state all --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" ]]; then
+            echo "PR #$pr already exists; not reopening"
+            exit 0
+          fi
+          {
+            echo '## Automated upstream upgrade'
+            echo "Base: $BASE"
+            echo "Upstream: $UPSTREAM"
+            echo "Tested commit: $CANDIDATE"
+            echo '### Versions'
+            git show "$BASE:version.json"
+            git show "$CANDIDATE:version.json"
+            echo "### Validation: PASS ([run]($run_url))"
+            echo '- Fork regression tests, upstream test:all, frontend build'
+            echo '### Changed files'
+            echo '~~~'
+            git diff --stat "$BASE" "$CANDIDATE"
+            echo '~~~'
+            echo '### Review-sensitive paths'
+            echo '~~~'
+            git diff --name-only "$BASE" "$CANDIDATE" -- src/database src/handlers src/services/notification.js src/index.js src/utils/settings.js src/utils/config.js
+            echo '~~~'
+            echo 'Human review, recovery point and approval required. Use merge commit; do not squash or rebase.'
+          } > "$RUNNER_TEMP/pr-body.md"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" --title "Upstream upgrade ${UPSTREAM:0:12}" --body-file "$RUNNER_TEMP/pr-body.md"
